@@ -25,7 +25,7 @@ TOKEN = os.getenv('DISCORD_TOKEN')
 GUILD_ID = os.getenv('GUILD_ID') 
 
 # Database Setup
-DB_NAME = "economy.db"
+DB_NAME = os.getenv('DB_NAME', 'economy.db')
 
 # --- Card Emojis Configuration ---
 # Replace the values with your custom emoji IDs after uploading images.
