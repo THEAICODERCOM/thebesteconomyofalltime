@@ -673,6 +673,36 @@ class StockCog(commands.Cog):
             embed.add_field(name=s[0], value=f"Price: {s[1]} | Volatility: {s[2]}", inline=False)
         await ctx.send(embed=embed)
 
+    @stock.command(name="inventory", description="View your stock portfolio")
+    async def inventory(self, ctx):
+        async with aiosqlite.connect(DB_NAME) as db:
+            # Join user_stocks with stocks to get current price
+            cursor = await db.execute("""
+                SELECT us.symbol, us.amount, s.price, s.volatility 
+                FROM user_stocks us 
+                JOIN stocks s ON us.symbol = s.symbol 
+                WHERE us.user_id = ? AND us.amount > 0
+            """, (ctx.author.id,))
+            portfolio = await cursor.fetchall()
+
+        if not portfolio:
+            return await ctx.send("You don't own any stocks.")
+
+        total_value = 0
+        embed = discord.Embed(title="📈 Stock Portfolio", color=discord.Color.blue())
+        
+        for symbol, amount, price, volatility in portfolio:
+            value = amount * price
+            total_value += value
+            embed.add_field(
+                name=f"{symbol} ({amount} shares)", 
+                value=f"Price: {price} | Value: {value:,}", 
+                inline=True
+            )
+            
+        embed.description = f"**Total Portfolio Value:** {total_value:,} coins"
+        await ctx.send(embed=embed)
+
     @stock.command(name="see", description="View stock performance graph")
     @app_commands.autocomplete(symbol=stock_symbol_autocomplete)
     async def see(self, ctx, symbol: str):
@@ -1297,54 +1327,6 @@ class GuildCog(commands.Cog):
             embed.add_field(name=f"#{i} {name}", value=f"Score: {score}", inline=False)
         await ctx.send(embed=embed)
 
-class ShopCog(commands.Cog):
-    def __init__(self, bot):
-        self.bot = bot
-
-    @commands.hybrid_group(name="shop", description="Shop commands")
-    async def shop(self, ctx):
-        if ctx.invoked_subcommand is None:
-            await ctx.send("Use `/shop help` or check available subcommands.", ephemeral=True)
-
-    @shop.command(name="buy_role", description="Buy a cosmetic role (Coin Sink)")
-    @app_commands.choices(role=[
-        app_commands.Choice(name="VIP (100k)", value="VIP"),
-        app_commands.Choice(name="Tycoon (1M)", value="Tycoon"),
-        app_commands.Choice(name="Whale (10M)", value="Whale"),
-        app_commands.Choice(name="Economy God (50M)", value="Economy God")
-    ])
-    async def buy_role(self, ctx, role: str):
-        costs = {"VIP": 100000, "Tycoon": 1000000, "Whale": 10000000, "Economy God": 50000000}
-        cost = costs[role]
-        
-        user = await get_user(ctx.author.id)
-        if not user: return await ctx.send("Register first!", ephemeral=True)
-        
-        if user[1] < cost:
-             return await ctx.send(f"You need {cost} coins for the {role} role.", ephemeral=True)
-             
-        async with aiosqlite.connect(DB_NAME) as db:
-            await db.execute("UPDATE users SET wallet = wallet - ? WHERE user_id = ?", (cost, ctx.author.id))
-            await db.commit()
-            
-        # Assign Role (Requires Manage Roles permission)
-        guild = ctx.guild
-        if guild:
-            role_obj = discord.utils.get(guild.roles, name=role)
-            if not role_obj:
-                # Create if not exists
-                try:
-                    role_obj = await guild.create_role(name=role, color=discord.Color.gold(), hoist=True)
-                except discord.Forbidden:
-                    return await ctx.send(f"Bought {role}, but I lack permission to create/assign roles.", ephemeral=True)
-            
-            try:
-                await ctx.author.add_roles(role_obj)
-                await ctx.send(f"🎉 **Congratulations!** You bought the {role} role for {cost} coins!")
-            except discord.Forbidden:
-                await ctx.send(f"Bought {role}, but I lack permission to assign it.", ephemeral=True)
-        else:
-            await ctx.send(f"Bought {role} for {cost} coins! (Role assignment failed: Not in a guild)")
 
 class EventCog(commands.Cog):
     def __init__(self, bot):
@@ -1930,24 +1912,87 @@ class GamesCog(commands.Cog):
             won = True; multiplier = 1
         elif bet_type == "green" and result_num == 0:
             won = True; multiplier = 35
+
+        # 1. Initial Embed
+        embed_start = discord.Embed(title="🎰 Roulette", color=discord.Color.gold())
+        embed_start.description = f"**{ctx.author.name}** placed a bet of **{parsed_amount:,}** coins on **{bet_type.title()}**!"
+        embed_start.set_footer(text="Spinning the wheel... (10s)")
+        await ctx.send(embed=embed_start)
+
+        # 2. Wait
+        await asyncio.sleep(10)
             
         async with aiosqlite.connect(DB_NAME) as db:
             if won:
                 winnings = parsed_amount * multiplier
                 await db.execute("UPDATE users SET wallet = wallet + ? WHERE user_id = ?", (winnings, ctx.author.id))
-                msg = f"🎉 **{result_num} ({color.title()})**! You won {winnings} coins!"
+                
+                embed_win = discord.Embed(title="🎉 You Won!", color=discord.Color.green())
+                embed_win.description = f"Result: **{result_num} ({color.title()})**\nYou won **{winnings:,}** coins!"
+                await ctx.send(embed=embed_win)
             else:
                 await db.execute("UPDATE users SET wallet = wallet - ? WHERE user_id = ?", (parsed_amount, ctx.author.id))
-                msg = f"💀 **{result_num} ({color.title()})**! You lost {parsed_amount} coins."
+                
+                embed_lose = discord.Embed(title="💀 You Lost", color=discord.Color.red())
+                embed_lose.description = f"Result: **{result_num} ({color.title()})**\nYou lost **{parsed_amount:,}** coins."
+                await ctx.send(embed=embed_lose)
+                
             await db.commit()
-            
-        await ctx.send(msg)
 
 async def heist_item_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
     async with aiosqlite.connect(DB_NAME) as db:
         cursor = await db.execute("SELECT name FROM items WHERE name LIKE ? LIMIT 25", (f"%{current}%",))
         items = await cursor.fetchall()
     return [app_commands.Choice(name=item[0], value=item[0]) for item in items]
+
+class ShopSelect(discord.ui.Select):
+    def __init__(self, items):
+        options = []
+        for name, type_, cost, desc in items:
+            short_desc = (desc[:95] + '...') if len(desc) > 95 else desc
+            options.append(discord.SelectOption(
+                label=f"{name} (${cost:,})",
+                description=short_desc,
+                value=name,
+                emoji="🎒" if type_ == "Gear" else "💊"
+            ))
+        super().__init__(placeholder="Select an item to buy...", min_values=1, max_values=1, options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        item_name = self.values[0]
+        await interaction.response.defer(ephemeral=True)
+        
+        async with aiosqlite.connect(DB_NAME) as db:
+            cursor = await db.execute("SELECT cost, type FROM items WHERE name = ?", (item_name,))
+            res = await cursor.fetchone()
+            if not res:
+                return await interaction.followup.send("Item not found.", ephemeral=True)
+            cost, type_ = res
+            
+            cursor = await db.execute("SELECT wallet FROM users WHERE user_id = ?", (interaction.user.id,))
+            user = await cursor.fetchone()
+            
+            if not user:
+                return await interaction.followup.send("Register first!", ephemeral=True)
+            
+            if user[0] < cost:
+                return await interaction.followup.send(f"You need {cost:,} coins to buy {item_name}.", ephemeral=True)
+            
+            try:
+                await db.execute("UPDATE users SET wallet = wallet - ? WHERE user_id = ?", (cost, interaction.user.id))
+                await db.execute("""
+                    INSERT INTO user_items (user_id, item_name, amount) VALUES (?, ?, 1)
+                    ON CONFLICT(user_id, item_name) DO UPDATE SET amount = amount + 1
+                """, (interaction.user.id, item_name))
+                await db.commit()
+                await interaction.followup.send(f"✅ **Purchased!** You bought {item_name} for {cost:,} coins.", ephemeral=True)
+            except Exception as e:
+                await interaction.followup.send(f"Error: {e}", ephemeral=True)
+
+class ShopView(discord.ui.View):
+    def __init__(self, items):
+        super().__init__(timeout=180)
+        self.add_item(ShopSelect(items))
 
 class HeistCog(commands.Cog):
     def __init__(self, bot):
@@ -1995,6 +2040,33 @@ class HeistCog(commands.Cog):
                 
         return success_mod, payout_mod, defense_mod, hunter_mod, consumables
 
+    @commands.hybrid_group(name="gear", description="Manage your heist gear")
+    async def gear(self, ctx):
+        if ctx.invoked_subcommand is None:
+            await ctx.send("Use `/gear inventory` or `/gear equip`", ephemeral=True)
+
+    @gear.command(name="inventory", description="View your owned gear")
+    async def gear_inventory(self, ctx):
+        async with aiosqlite.connect(DB_NAME) as db:
+            cursor = await db.execute("""
+                SELECT ui.item_name, ui.amount, i.description 
+                FROM user_items ui
+                JOIN items i ON ui.item_name = i.name
+                WHERE ui.user_id = ? AND i.type = 'Gear'
+            """, (ctx.author.id,))
+            items = await cursor.fetchall()
+            
+        if not items: return await ctx.send("You have no gear. Visit `/heist shop` to buy some!")
+        
+        embed = discord.Embed(title="🎒 My Gear", color=discord.Color.orange())
+        for name, amt, desc in items:
+            embed.add_field(name=f"{name} (x{amt})", value=desc, inline=False)
+        await ctx.send(embed=embed)
+
+    @gear.command(name="equip", description="Manage equipped gear")
+    async def gear_equip(self, ctx):
+         await ctx.send("🔧 **Gear Info:** All owned gear is automatically equipped and active during heists! No manual equipping required.")
+
     @commands.hybrid_group(name="heist", description="Heist and Bounty System")
     async def heist(self, ctx):
         if ctx.invoked_subcommand is None:
@@ -2006,11 +2078,12 @@ class HeistCog(commands.Cog):
             cursor = await db.execute("SELECT name, type, cost, description FROM items")
             items = await cursor.fetchall()
         
-        embed = discord.Embed(title="🕵️ Heist Shop", color=discord.Color.dark_grey())
+        embed = discord.Embed(title="🕵️ Heist Shop", description="Select an item below to purchase instantly!", color=discord.Color.dark_grey())
         for name, type_, cost, desc in items:
-            embed.add_field(name=f"{name} ({type_}) - ${cost}", value=desc, inline=False)
+            embed.add_field(name=f"{name} ({type_}) - ${cost:,}", value=desc, inline=False)
         
-        await ctx.send(embed=embed)
+        view = ShopView(items)
+        await ctx.send(embed=embed, view=view)
 
     @heist.command(name="buy", description="Buy an item")
     @app_commands.autocomplete(item=heist_item_autocomplete)
@@ -2441,7 +2514,6 @@ class EconomyBot(commands.Bot):
         await self.add_cog(BankCog(self))
         await self.add_cog(StockCog(self))
         await self.add_cog(GuildCog(self))
-        await self.add_cog(ShopCog(self))
         await self.add_cog(EventCog(self))
         await self.add_cog(GamesCog(self))
         await self.add_cog(HeistCog(self))
@@ -2459,36 +2531,10 @@ class EconomyBot(commands.Bot):
     async def on_ready(self):
         print(f'Logged in as {self.user} (ID: {self.user.id})')
         print('------')
-        
-        # Auto-create roles on startup
-        for guild in self.guilds:
-            await self.ensure_roles(guild)
 
     async def on_guild_join(self, guild):
         print(f"Joined new guild: {guild.name} (ID: {guild.id})")
-        await self.ensure_roles(guild)
 
-    async def ensure_roles(self, guild):
-        """Ensures that the necessary shop roles exist in the guild."""
-        required_roles = ["VIP", "Tycoon", "Whale", "Economy God"]
-        
-        if not guild.me.guild_permissions.manage_roles:
-            print(f"⚠️ Missing 'Manage Roles' permission in {guild.name}. Cannot create roles.")
-            return
-
-        for role_name in required_roles:
-            role = discord.utils.get(guild.roles, name=role_name)
-            if not role:
-                try:
-                    await guild.create_role(name=role_name, color=discord.Color.gold(), hoist=True)
-                    print(f"✅ Created role '{role_name}' in {guild.name}")
-                except discord.Forbidden:
-                    print(f"❌ Failed to create role '{role_name}' in {guild.name} (Permission Denied)")
-                except Exception as e:
-                    print(f"❌ Error creating role '{role_name}' in {guild.name}: {e}")
-            else:
-                # Optional: Check if we want to update existing roles, but usually unnecessary
-                pass
 
 
     @tasks.loop(seconds=10)
@@ -2869,7 +2915,6 @@ class HelpSelect(discord.ui.Select):
             discord.SelectOption(label="Stock", description="Stock market", emoji="📈"),
             discord.SelectOption(label="Guild", description="Guild system", emoji="🏰"),
             discord.SelectOption(label="Event", description="Global events", emoji="🌍"),
-            discord.SelectOption(label="Shop", description="Buy roles and items", emoji="🛒"),
             discord.SelectOption(label="Games", description="Interactive games", emoji="🎲"),
             discord.SelectOption(label="Heist & Bounty", description="Criminal activities", emoji="🕵️"),
             discord.SelectOption(label="Admin", description="Admin commands", emoji="🛡️"),
@@ -2912,9 +2957,6 @@ class HelpSelect(discord.ui.Select):
         elif category == "Event":
             embed.add_field(name="/event info", value="Current global event", inline=False)
             embed.add_field(name="/event participate", value="Join event activity", inline=False)
-        elif category == "Shop":
-            embed.add_field(name="/shop buy_role", value="Buy cosmetic roles", inline=False)
-            embed.add_field(name="/heist shop", value="Buy heist gear", inline=False)
         elif category == "Games":
             embed.add_field(name="/coinflip <amt> <side>", value="Double or nothing", inline=False)
             embed.add_field(name="/slots <amt>", value="Spin the slots", inline=False)
@@ -2924,6 +2966,7 @@ class HelpSelect(discord.ui.Select):
             embed.add_field(name="/hl <amt>", value="Higher or Lower", inline=False)
         elif category == "Heist & Bounty":
             embed.add_field(name="/heist shop", value="Buy gear", inline=False)
+            embed.add_field(name="/gear inventory", value="View owned gear", inline=False)
             embed.add_field(name="/heist rob <user>", value="Commit a crime", inline=False)
             embed.add_field(name="/heist inventory", value="View contraband", inline=False)
             embed.add_field(name="/heist secure", value="Use Safe House for immunity", inline=False)
@@ -2941,6 +2984,8 @@ class HelpView(discord.ui.View):
     def __init__(self):
         super().__init__()
         self.add_item(HelpSelect())
+        self.add_item(discord.ui.Button(label="Support Server", url="https://discord.gg/ZHZdcQfJ8z"))
+        self.add_item(discord.ui.Button(label="Invite Bot", url="https://discord.com/api/oauth2/authorize?client_id=1474382839792402654&permissions=268487680&scope=bot%20applications.commands"))
 
 @bot.tree.command(name="help", description="Show help")
 async def help_command(interaction: discord.Interaction):
