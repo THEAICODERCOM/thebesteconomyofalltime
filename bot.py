@@ -2075,12 +2075,46 @@ class HeistCog(commands.Cog):
     @heist.command(name="shop", description="Buy heist gear and consumables")
     async def shop(self, ctx):
         async with aiosqlite.connect(DB_NAME) as db:
-            cursor = await db.execute("SELECT name, type, cost, description FROM items")
+            # Order by Type (Gear -> Defense -> Consumable) then Cost
+            cursor = await db.execute("""
+                SELECT name, type, cost, description 
+                FROM items 
+                ORDER BY 
+                    CASE type 
+                        WHEN 'Gear' THEN 1 
+                        WHEN 'Defense' THEN 2 
+                        WHEN 'Consumable' THEN 3 
+                        ELSE 4 
+                    END, 
+                    cost ASC
+            """)
             items = await cursor.fetchall()
         
-        embed = discord.Embed(title="🕵️ Heist Shop", description="Select an item below to purchase instantly!", color=discord.Color.dark_grey())
+        embed = discord.Embed(
+            title="🕵️ Heist Shop", 
+            description="Equip yourself for the next big score!\nUse the **menu below** to purchase items.",
+            color=discord.Color.from_rgb(47, 49, 54) # Dark theme
+        )
+        
+        # Group items for display
+        grouped = {}
         for name, type_, cost, desc in items:
-            embed.add_field(name=f"{name} ({type_}) - ${cost:,}", value=desc, inline=False)
+            if type_ not in grouped: grouped[type_] = []
+            grouped[type_].append((name, cost, desc))
+            
+        type_emojis = {"Gear": "🎒", "Consumable": "💊", "Defense": "🛡️"}
+        
+        for type_name, item_list in grouped.items():
+            emoji = type_emojis.get(type_name, "📦")
+            field_value = ""
+            for name, cost, desc in item_list:
+                field_value += f"> **{name}** — `${cost:,}`\n> *{desc}*\n\n"
+            
+            embed.add_field(
+                name=f"{emoji} {type_name}s", 
+                value=field_value, 
+                inline=False
+            )
         
         view = ShopView(items)
         await ctx.send(embed=embed, view=view)
